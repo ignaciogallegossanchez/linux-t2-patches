@@ -50,7 +50,7 @@ Signed-off-by: Ignacio Gallegos Sánchez <igallaecus@gmail.com>
  1 file changed, 331 insertions(+), 140 deletions(-)
 
 diff --git a/drivers/hid/hid-magicmouse.c b/drivers/hid/hid-magicmouse.c
-index 791493754..defffbbd8 100644
+index f67203097f54..54af238b03b9 100644
 --- a/drivers/hid/hid-magicmouse.c
 +++ b/drivers/hid/hid-magicmouse.c
 @@ -64,6 +64,7 @@ MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state fie
@@ -723,7 +723,7 @@ index 791493754..defffbbd8 100644
 +	if (t2 && hdev->type != HID_TYPE_USBMOUSE)
 +		return -ENODEV;
  
- 	msc = devm_kzalloc(&hdev->dev, sizeof(*msc), GFP_KERNEL);
+ 	msc = devm_kzalloc_obj(&hdev->dev, *msc);
  	if (msc == NULL) {
 @@ -1545,20 +1749,10 @@ static int magicmouse_probe(struct hid_device *hdev,
  		msc->input_ops.setup_input = magicmouse_setup_input_spi;
