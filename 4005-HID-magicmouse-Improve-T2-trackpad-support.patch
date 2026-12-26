@@ -35,8 +35,8 @@ Fixes and changes to existing code:
    every model instead of a value derived from a guessed surface size.
  - The approach area is no longer advertised; these frames do not carry
    it.
- - The button is reported from the frame only, not a second time through
-   hidinput.
+ - The button is reported once, from the mouse part that every report has,
+   not a second time through hidinput.
  - The T2 models are kept in one table instead of five lists.
  - magicmouse_open() closes the device again when it fails, and returns
    an error for a short dimensions reply.
@@ -46,11 +46,11 @@ Fixes and changes to existing code:
 
 Signed-off-by: Ignacio Gallegos Sánchez <igallaecus@gmail.com>
 ---
- drivers/hid/hid-magicmouse.c | 471 ++++++++++++++++++++++++-----------
- 1 file changed, 331 insertions(+), 140 deletions(-)
+ drivers/hid/hid-magicmouse.c | 478 ++++++++++++++++++++++++++++++-------------
+ 1 file changed, 336 insertions(+), 142 deletions(-)
 
 diff --git a/drivers/hid/hid-magicmouse.c b/drivers/hid/hid-magicmouse.c
-index f67203097f54..54af238b03b9 100644
+index f67203097f54..f5f238108152 100644
 --- a/drivers/hid/hid-magicmouse.c
 +++ b/drivers/hid/hid-magicmouse.c
 @@ -64,6 +64,7 @@ MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state fie
@@ -323,7 +323,7 @@ index f67203097f54..54af238b03b9 100644
  		schedule_delayed_work(&msc->work, msecs_to_jiffies(10));
  		return 1;
  	}
-@@ -947,18 +950,190 @@ static int magicmouse_raw_event_spi(struct hid_device *hdev,
+@@ -947,18 +950,194 @@ static int magicmouse_raw_event_spi(struct hid_device *hdev,
  	return magicmouse_raw_event_mtp(hdev, report, data + hdr_sz, size - hdr_sz);
  }
  
@@ -347,7 +347,7 @@ index f67203097f54..54af238b03b9 100644
 + * @contact_len:	length of the contact block, num_contacts records
 + * @unknown2:		unknown
 + * @num_contacts:	number of contact records
-+ * @buttons:		bit 0: button pressed
++ * @buttons:		bit 0: button pressed, same as in the mouse part, unused
 + */
 +struct t2_frame_header {
 +	u8 format;
@@ -449,36 +449,22 @@ index f67203097f54..54af238b03b9 100644
 +	input_report_abs(input, ABS_MT_POSITION_Y, -le16_to_int(c->abs_y));
 +}
 +
- static int magicmouse_raw_event_t2(struct hid_device *hdev,
- 		struct hid_report *report, u8 *data, int size)
- {
-+	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
-+	struct input_dev *input = msc->input;
- 	const size_t hdr_sz = sizeof(struct tp_mouse_report);
++static void magicmouse_report_t2_frame(struct input_dev *input,
++				       const u8 *frame, unsigned int frame_len)
++{
 +	const struct t2_frame_header *hdr;
 +	const struct t2_contact *c;
-+	const u8 *frame;
-+	unsigned int frame_len, contacts_off, contact_len, i;
-+	bool has_contacts;
- 
--	if (!size)
-+	if (size < hdr_sz || data[0] != TRACKPAD2_USB_REPORT_ID)
- 		return 0;
- 
--	if (data[0] != TRACKPAD2_USB_REPORT_ID || size < hdr_sz)
-+	frame = data + hdr_sz;
-+	frame_len = size - hdr_sz;
++	unsigned int contacts_off, contact_len, i;
 +
 +	hdr = (const struct t2_frame_header *)frame;
 +	if (frame_len < sizeof(*hdr) || hdr->format != MTP_REPORT_ID ||
 +	    hdr->header_len < sizeof(*hdr))
- 		return 0;
- 
--	return magicmouse_raw_event_mtp(hdev, report, data + hdr_sz, size - hdr_sz);
++		return;
++
 +	contacts_off = hdr->header_len + le16_to_cpu(hdr->extra_len);
 +	contact_len = le16_to_cpu(hdr->contact_len);
 +	if (contacts_off + contact_len > frame_len)
-+		return 0;
++		return;
 +
 +	/*
 +	 * The contact block must hold exactly the records the header counts,
@@ -486,46 +472,65 @@ index f67203097f54..54af238b03b9 100644
 +	 * records, but the MacBookPro16,1 trackpad only sends 30-byte ones.
 +	 */
 +	if (contact_len != hdr->num_contacts * sizeof(*c))
-+		return 0;
++		return;
 +
 +	/*
 +	 * A frame without a contact block says nothing about the contacts,
 +	 * unlike an empty one, which ends them all.
 +	 */
-+	has_contacts = le16_to_cpu(hdr->content) & T2_FRAME_CONTACTS;
-+	if (!has_contacts && hdr->num_contacts)
-+		return 0;
++	if (!(le16_to_cpu(hdr->content) & T2_FRAME_CONTACTS))
++		return;
 +
-+	if (has_contacts) {
-+		for (i = 0; i < hdr->num_contacts; i++) {
-+			c = (const struct t2_contact *)(frame + contacts_off) + i;
++	for (i = 0; i < hdr->num_contacts; i++) {
++		c = (const struct t2_contact *)(frame + contacts_off) + i;
 +
-+			if (c->stage < T2_PATH_MAKE_TOUCH ||
-+			    c->stage > T2_PATH_BREAK_TOUCH)
-+				continue;
++		if (c->stage < T2_PATH_MAKE_TOUCH ||
++		    c->stage > T2_PATH_BREAK_TOUCH)
++			continue;
 +
-+			magicmouse_report_t2_contact(input, c);
-+		}
-+
-+		input_mt_sync_frame(input);
++		magicmouse_report_t2_contact(input, c);
 +	}
 +
-+	input_report_key(input, BTN_MOUSE, hdr->buttons & 1);
++	input_mt_sync_frame(input);
++}
++
+ static int magicmouse_raw_event_t2(struct hid_device *hdev,
+ 		struct hid_report *report, u8 *data, int size)
+ {
+-	const size_t hdr_sz = sizeof(struct tp_mouse_report);
++	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
++	const struct tp_mouse_report *mouse = (const struct tp_mouse_report *)data;
++	struct input_dev *input = msc->input;
+ 
+-	if (!size)
++	if (size < sizeof(*mouse) || mouse->report_id != TRACKPAD2_USB_REPORT_ID)
+ 		return 0;
+ 
+-	if (data[0] != TRACKPAD2_USB_REPORT_ID || size < hdr_sz)
+-		return 0;
++	magicmouse_report_t2_frame(input, data + sizeof(*mouse),
++				   size - sizeof(*mouse));
+ 
+-	return magicmouse_raw_event_mtp(hdev, report, data + hdr_sz, size - hdr_sz);
++	/*
++	 * Every report has the button in its mouse part, also those without a
++	 * frame, which the device sends while it is not in multitouch mode.
++	 */
++	input_report_key(input, BTN_MOUSE, mouse->buttons & 1);
 +	input_sync(input);
 +
 +	return 1;
  }
  
  static int magicmouse_event(struct hid_device *hdev, struct hid_field *field,
-@@ -980,6 +1155,16 @@ static int magicmouse_event(struct hid_device *hdev, struct hid_field *field,
+@@ -980,6 +1159,15 @@ static int magicmouse_event(struct hid_device *hdev, struct hid_field *field,
  		 */
  		return 1;
  	}
 +
 +	/*
-+	 * The T2 frame parser reports the button from the frame header.
-+	 * Keep hidinput from reporting it again from the mouse part of the
-+	 * same report.
++	 * magicmouse_raw_event_t2() has reported the button. Keep hidinput
++	 * from reporting it again.
 +	 */
 +	if (msc->input_ops.raw_event == magicmouse_raw_event_t2 &&
 +	    field->report->id == TRACKPAD2_USB_REPORT_ID)
@@ -534,7 +539,7 @@ index f67203097f54..54af238b03b9 100644
  	return 0;
  }
  
-@@ -1175,8 +1360,6 @@ struct magicmouse_t2_properties {
+@@ -1175,8 +1363,6 @@ struct magicmouse_t2_properties {
  	int min_y;
  	int max_x;
  	int max_y;
@@ -543,7 +548,7 @@ index f67203097f54..54af238b03b9 100644
  };
  
  static const struct magicmouse_t2_properties magicmouse_t2_configs[] = {
-@@ -1191,13 +1374,27 @@ static const struct magicmouse_t2_properties magicmouse_t2_configs[] = {
+@@ -1191,13 +1377,27 @@ static const struct magicmouse_t2_properties magicmouse_t2_configs[] = {
  	T2_TOUCHPAD_ENTRY(J152F),
  };
  
@@ -573,7 +578,7 @@ index f67203097f54..54af238b03b9 100644
  	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
  
  	__set_bit(INPUT_PROP_BUTTONPAD, input->propbit);
-@@ -1208,8 +1405,6 @@ static int magicmouse_setup_input_int_tpd(struct input_dev *input,
+@@ -1208,8 +1408,6 @@ static int magicmouse_setup_input_int_tpd(struct input_dev *input,
  	__clear_bit(REL_X, input->relbit);
  	__clear_bit(REL_Y, input->relbit);
  
@@ -582,7 +587,7 @@ index f67203097f54..54af238b03b9 100644
  	/* finger touch area */
  	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 5000, 0, 0);
  	input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, 5000, 0, 0);
-@@ -1283,7 +1478,9 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
+@@ -1283,7 +1481,9 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
  	int ret = magicmouse_setup_input_int_tpd(input, hdev, J314_TP_MIN_X,
  						 J314_TP_MIN_Y, J314_TP_MAX_X,
  						 J314_TP_MAX_Y, J314_TP_RES_X,
@@ -593,7 +598,7 @@ index f67203097f54..54af238b03b9 100644
  	if (ret)
  		return ret;
  
-@@ -1296,7 +1493,9 @@ static int magicmouse_setup_input_spi(struct input_dev *input,
+@@ -1296,7 +1496,9 @@ static int magicmouse_setup_input_spi(struct input_dev *input,
  	int ret = magicmouse_setup_input_int_tpd(input, hdev, J314_TP_MIN_X,
  						 J314_TP_MIN_Y, J314_TP_MAX_X,
  						 J314_TP_MAX_Y, J314_TP_RES_X,
@@ -604,7 +609,7 @@ index f67203097f54..54af238b03b9 100644
  	if (ret)
  		return ret;
  
-@@ -1306,24 +1505,44 @@ static int magicmouse_setup_input_spi(struct input_dev *input,
+@@ -1306,24 +1508,44 @@ static int magicmouse_setup_input_spi(struct input_dev *input,
  static int magicmouse_setup_input_t2(struct input_dev *input,
  				      struct hid_device *hdev)
  {
@@ -662,7 +667,7 @@ index f67203097f54..54af238b03b9 100644
  	return 0;
  }
  
-@@ -1388,15 +1607,6 @@ static int magicmouse_enable_multitouch(struct hid_device *hdev)
+@@ -1388,15 +1610,6 @@ static int magicmouse_enable_multitouch(struct hid_device *hdev)
  	case SPI_DEVICE_ID_APPLE_MACBOOK_PRO16_2021:
  	case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2:
  	case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC:
@@ -678,7 +683,7 @@ index f67203097f54..54af238b03b9 100644
  		switch (hdev->vendor) {
  		case BT_VENDOR_ID_APPLE:
  			feature_size = sizeof(feature_mt_trackpad2_bt);
-@@ -1413,8 +1623,13 @@ static int magicmouse_enable_multitouch(struct hid_device *hdev)
+@@ -1413,8 +1626,13 @@ static int magicmouse_enable_multitouch(struct hid_device *hdev)
  		feature = feature_mt_mouse2;
  		break;
  	default:
@@ -694,7 +699,7 @@ index f67203097f54..54af238b03b9 100644
  	}
  
  	buf = kmemdup(feature, feature_size, GFP_KERNEL);
-@@ -1504,6 +1719,7 @@ static void magicmouse_battery_timer_tick(struct timer_list *t)
+@@ -1504,6 +1722,7 @@ static void magicmouse_battery_timer_tick(struct timer_list *t)
  static int magicmouse_probe(struct hid_device *hdev,
  	const struct hid_device_id *id)
  {
@@ -702,7 +707,7 @@ index f67203097f54..54af238b03b9 100644
  	struct magicmouse_sc *msc;
  	struct hid_report *report;
  	int ret;
-@@ -1512,20 +1728,8 @@ static int magicmouse_probe(struct hid_device *hdev,
+@@ -1512,20 +1731,8 @@ static int magicmouse_probe(struct hid_device *hdev,
   	    hdev->type != HID_TYPE_SPI_MOUSE)
   		return -ENODEV;
  
@@ -725,7 +730,7 @@ index f67203097f54..54af238b03b9 100644
  
  	msc = devm_kzalloc_obj(&hdev->dev, *msc);
  	if (msc == NULL) {
-@@ -1545,20 +1749,10 @@ static int magicmouse_probe(struct hid_device *hdev,
+@@ -1545,20 +1752,10 @@ static int magicmouse_probe(struct hid_device *hdev,
  		msc->input_ops.setup_input = magicmouse_setup_input_spi;
  		break;
  	default:
@@ -748,7 +753,7 @@ index f67203097f54..54af238b03b9 100644
  			msc->input_ops.raw_event = magicmouse_raw_event_usb;
  			msc->input_ops.setup_input = magicmouse_setup_input_usb;
  		}
-@@ -1622,15 +1816,6 @@ static int magicmouse_probe(struct hid_device *hdev,
+@@ -1622,15 +1819,6 @@ static int magicmouse_probe(struct hid_device *hdev,
  		break;
  	case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2:
  	case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC:
@@ -764,7 +769,7 @@ index f67203097f54..54af238b03b9 100644
  		switch (id->vendor) {
  		case BT_VENDOR_ID_APPLE:
  			report = hid_register_report(hdev, HID_INPUT_REPORT,
-@@ -1649,7 +1834,13 @@ static int magicmouse_probe(struct hid_device *hdev,
+@@ -1649,7 +1837,13 @@ static int magicmouse_probe(struct hid_device *hdev,
  		case BUS_SPI:
  			report = hid_register_report(hdev, HID_INPUT_REPORT, SPI_REPORT_ID, 0);
  			break;
